@@ -3,15 +3,15 @@ import new_enc
 import random
 
 MAX_CAPACITY = 1000
-DAYS = 365
 random.seed(42)
-def gen_random_sample(num_req: int, num_room: int):
+def gen_random_sample(num_req: int, num_room: int, days=50):
     new_enc.requests = []
     new_enc.rooms = []
-    new_enc._request_id = new_enc._room_id = 0
+    new_enc._request_id = new_enc._var_id = new_enc._room_id = 0
+    new_enc.vars = dict()
     for _ in range(num_req):
         num_people = random.randint(1, MAX_CAPACITY)
-        length_of_stay = random.randint(1, DAYS)
+        length_of_stay = random.randint(1, days)
         new_enc.add_request(num_people, length_of_stay)
     for _ in range(num_room):
         capacity = random.randint(1, MAX_CAPACITY)
@@ -19,10 +19,10 @@ def gen_random_sample(num_req: int, num_room: int):
 
 
 if __name__ == "__main__":
-    new_enc.days = DAYS
     num_req = int(input("Number of requests: "))
     num_room = int(input("Number of rooms: "))
-    gen_random_sample(num_req, num_room)
+    days = int(input("Number of days: "))
+    gen_random_sample(num_req, num_room, days)
     slv = new_enc.encode()
     print(slv)
     print("vars:")
