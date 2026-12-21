@@ -22,6 +22,12 @@ RoomAllocator::RoomAllocator (const std::vector<Room> &rooms,
 }
 
 
+RoomAllocator::~RoomAllocator ()
+{
+  slv_.disconnect_external_propagator();
+}
+
+
 int
 RoomAllocator::run ()
 {
@@ -51,8 +57,6 @@ RoomAllocator::run ()
       break;
   }
 
-  slv_.disconnect_external_propagator();
-
   running_ = false;
   done_ = true;
   return ret;
@@ -61,43 +65,49 @@ RoomAllocator::run ()
 
 std::vector<Decision>
 RoomAllocator::decode ()
-const
 {
+  /* XXX: assert SATISFIED */
   std::cout << "total vars: " << var_counter_ << std::endl;
-  return {};
-}
 
+  std::vector<Decision> decisions;
 
-RoomAllocator::RequestMarker &
-RoomAllocator::notify_marker_ (RequestId request_id,
-                               RoomId room_id)
-{
-  if (request_markers_.contains(request_id))
-    return request_markers_.at(request_id);
-  
-  const Request &request = requests_.at(request_id);
+  for (auto it_request : requests_) {
+    RequestId request_id = it_request.first;
+    const Request &request = it_request.second;
 
-  RequestMarker marker;
-  marker.room_id = room_id;
-  marker.start_date = std::nullopt;
-  marker.excluded_dates = std::nullopt;
+    for (auto it_room : rooms_) {
+      RoomId room_id = it_room.first;
+      const Room &room = it_room.second;
 
-  for (auto it_room : rooms_) {
-    RoomId excl_room_id = it_room.first;
-    const Room &excl_room = it_room.second;
+      if (room.capacity < request.num_people)
+        continue;
 
-    if (excl_room_id == room_id)
-      continue;
+      QrTuple qr = {request_id, room_id};
+      int qrv = vars_top_enc_.at(qr);
 
-    if (excl_room.capacity < request.num_people)
-      continue;
+      if (slv_.val(qrv) <= 0)
+        /* not this room */
+        continue;
 
-    marker.excluded_rooms.push_back(excl_room_id);
+      for (Date date = 0; date < days_; ++date) {
+        QrdTuple qrd = {request_id, room_id, date};
+        int v;
+
+        if (!vars_start_enc_.contains(qrd)
+         || slv_.val((v = vars_start_enc_.at(qrd))) <= 0)
+          continue;
+
+        Date end_date = date + request.length_of_stay - 1;
+        Decision d = {request_id, room_id, date, end_date};
+        decisions.push_back(std::move(d));
+        break;
+      }
+    }
   }
-
-  unfinished_markers_.insert(request_id);
-  return (request_markers_[request_id] = std::move(marker));
+  
+  return decisions;
 }
+
 
 
 void
@@ -125,8 +135,8 @@ RoomAllocator::notify_assignment (const std::vector<int> &lits)
       
       RequestMarker &marker =
         notify_marker_(qrd.request_id, qrd.room_id);
-      marker.start_date = qrd.date;
-      /* XXX: excluded dates? */
+      const Request &request = requests_.at(qrd.request_id);
+      add_dates_to_marker_(marker, qrd.date, request.length_of_stay);
       continue;
     }
 
@@ -137,11 +147,13 @@ RoomAllocator::notify_assignment (const std::vector<int> &lits)
 
       RequestMarker &marker =
         notify_marker_(qrd.request_id, qrd.room_id);
-      marker.start_date = qrd.date;
-      /* XXX: exclude dates. */
+      const Request &request = requests_.at(qrd.request_id);
+      add_dates_to_marker_(marker, qrd.date, request.length_of_stay);
       continue;
     }
   }
+
+  flush_observed_();
 }
 
 
@@ -158,11 +170,45 @@ void
 RoomAllocator::notify_backtrack (size_t new_level)
 {
   std::cout << "backtracking down to " << new_level << std::endl;
+
+  size_t old_level = level_lims_.size();
   
-  if (new_level < level_lims_.size()) {
+  if (new_level < old_level) {
+    for (ssize_t i = (ssize_t)old_level - 1; i >= (ssize_t)new_level; --i) {
+      int v = trail_.at(i);
+
+      if (v < 0
+       && vars_top_dec_.contains(-v))
+        /* propagated from other room */
+        continue;
+
+      if (v > 0
+       && vars_top_dec_.contains(v)) {
+        /* XXX */
+        continue;
+      }
+
+      if (v < 0
+       && vars_norm_dec_.contains(-v))
+        continue;
+
+      if (v > 0
+       && vars_norm_dec_.contains(v))
+        continue;
+
+      if (v < 0
+       && vars_start_dec_.contains(-v))
+        continue;
+
+      if (v > 0
+       && vars_start_dec_.contains(v))
+        continue;
+    }
+
     trail_.resize(level_lims_[new_level]);
     level_lims_.resize(new_level);
   }
+
 }
 
 
@@ -211,42 +257,39 @@ RoomAllocator::cb_add_external_clause_lit ()
 int
 RoomAllocator::cb_propagate ()
 {
-#if 0
-  // std::cout << "cb_propagate yeah yeah" << std::endl;
-  if (unfinished_markers_.size() > 0) {
-    RequestId request_id = unfinished_markers_.front();
-    RequestMarker &marker = request_markers_.at(request_id);
-
-    if (marker.excluded_rooms_idx < marker.excluded_rooms.size()) {
-      RoomId room_id =
-        marker.excluded_rooms.at(marker.excluded_rooms_idx++);
-
-      QrTuple qr = {request_id, room_id};
-      int qrv = vars_top_enc_.at(qr);
-
-      return -qrv;
-    }
-
-    /* XXX: check excluded dates */
-  }
-#endif
-
   /*
    * Try blocking out whole rooms first
    */
   for (RequestId request_id : unfinished_markers_) {
-    RequestMarker &marker = request_markers_.at(request_id);
+    RequestMarker &m = request_markers_.at(request_id);
 
-    if (marker.excluded_rooms_idx < marker.excluded_rooms.size()) {
+    if (m.excluded_rooms_idx < m.excluded_rooms.size()) {
       RoomId excl_room_id =
-        marker.excluded_rooms.at(marker.excluded_rooms_idx++);
+        m.excluded_rooms.at(m.excluded_rooms_idx++);
       QrTuple prop_qr = {request_id, excl_room_id};
       int prop_lit = -vars_top_enc_.at(prop_qr);
       
-      if (marker.is_finished())
+      if (m.is_finished())
         unfinished_markers_.erase(request_id);
 
+      std::cout << std::format("prop_lit: {}", pr_(-prop_lit)) << std::endl;
       return prop_lit;
+    }
+
+    if (m.start_date.has_value()
+     && m.excluded_dates_idx < m.excluded_dates.size()) {
+      // std::cout <<  "ayoo" << std::endl;
+      
+      Date date = m.excluded_dates.at(m.excluded_dates_idx);
+      QrdTuple excl_qrd = {request_id, m.room_id, date};
+      int excl_v = maybe_new_start_var_(excl_qrd);
+      
+      if (m.excluded_rooms_dated_idx >= m.excluded_rooms_dated.size()) {
+        m.excluded_rooms_dated_idx = 0;
+        ++m.excluded_dates_idx;
+      }
+
+      return -excl_v;
     }
 
     /* XXX: check dates? */
@@ -260,11 +303,10 @@ int
 RoomAllocator::cb_add_reason_clause_lit (int plit)
 {
   if (! reason_active_ ) {
-    if (plit < 0
-     && vars_top_dec_.contains(-plit)) {
+    if (plit < 0 && vars_top_dec_.contains(-plit)) {
       /* QR_{x,y} => -QR_{x, y'} */
       QrTuple qr = vars_top_dec_.at(-plit);
-      RequestMarker &marker = request_markers_.at(qr.request_id);
+      const RequestMarker &marker = request_markers_.at(qr.request_id);
 
       QrTuple reason_qr = {qr.request_id, marker.room_id};
       int reason_v = vars_top_enc_.at(reason_qr);
@@ -274,6 +316,36 @@ RoomAllocator::cb_add_reason_clause_lit (int plit)
           pr_(reason_v), pr_(-plit))
         << std::endl;
       reason_clause_ = {-reason_v, plit};
+    } else if (plit < 0 && vars_start_dec_.contains(-plit)) {
+      QrdTuple qrd = vars_start_dec_.at(-plit);
+
+      for (auto it_marker : request_markers_) {
+        const RequestMarker &m = it_marker.second;
+        
+        if (m.room_id != qrd.room_id)
+          continue;
+
+        if (! m.start_date.has_value() )
+          continue;
+
+        if (qrd.date < m.start_date.value()
+         || qrd.date > m.end_date)
+          continue; /* XXX: can this even happen?? */
+
+        if (m.request_id == qrd.request_id) {
+          /* ... */
+          break;
+        } else if (m.request_id != qrd.request_id) {
+          QrdTuple reason_qrd = {m.request_id, qrd.room_id, qrd.date};
+          int qrdsv = maybe_new_start_var_(reason_qrd);
+          reason_clause_ = {-qrdsv, plit};
+          break;
+        }
+      }
+
+    } else if (plit < 0 && vars_norm_dec_.contains(-plit)) {
+      QrdTuple qrd = vars_norm_dec_.at(-plit);
+      /* XXX: shouldn't even happen */
     }
 
     reason_idx_ = 0;
@@ -309,6 +381,7 @@ RoomAllocator::register_start_ ()
     const Request &request = it_request.second;
 
     std::vector<int> request_top_vars;
+    std::set<RoomId> &valid_rooms = valid_rooms_[request_id];
 
     for (auto it_room : rooms_) {
       RoomId room_id = it_room.first;
@@ -317,10 +390,9 @@ RoomAllocator::register_start_ ()
       if (room.capacity < request.num_people)
         continue;
 
-#if 0
-      std::cout << std::format("new QR top-level: ({} {})",
-        request_id, room_id) << std::endl;
-#endif
+      valid_rooms.insert(room_id);
+      valid_requests_[room_id].insert(request_id);
+
       QrTuple qr = {request_id, room_id};
       int qrv = new_top_var_(qr);
       request_top_vars.push_back(qrv);
@@ -330,12 +402,17 @@ RoomAllocator::register_start_ ()
       int qrdv  = maybe_new_norm_var_(qrd);
       room_var_lists[room_id].push_back(qrdv);
 
-      /* QRDSV_{x,y,d} => QRD_{x,y,d} */
+      /* QRDS_{x,y,d} => QRD_{x,y,d} */
       slv_.add(-qrdsv);
       slv_.add(qrdv);
       slv_.add(0);
 
-      /* QRDSV_{x,y,d} => QR_{x,y} */
+      /* -QRD_{x,y,d} => -QRDS_{x,y,d} */
+      slv_.add(qrdv);
+      slv_.add(-qrdsv);
+      slv_.add(0);
+
+      /* QRDS_{x,y,d} => QR_{x,y} */
       slv_.add(-qrdsv);
       slv_.add(qrv);
       slv_.add(0);
@@ -418,26 +495,78 @@ std::string
 RoomAllocator::pr_ (int v)
 const
 {
+  std::string sgn = "+";
+  if (v < 0) {
+    v = -v;
+    sgn = "-";
+  }
+  
   if (vars_top_dec_.contains(v)) {
     QrTuple qr = vars_top_dec_.at(v);
-    return std::format("({} {})", qr.request_id, qr.room_id);
+    return std::format("{}({} {})", sgn, qr.request_id, qr.room_id);
   }
 
   if (vars_norm_dec_.contains(v)) {
     QrdTuple qrd = vars_norm_dec_.at(v);
-    return std::format("({} {} {})",
-     qrd.request_id, qrd.room_id, qrd.date);
+    return std::format("{}({} {} {})",
+     sgn, qrd.request_id, qrd.room_id, qrd.date);
   }
 
   if (vars_start_dec_.contains(v)) {
     QrdTuple qrd = vars_start_dec_.at(v);
-    return std::format("({} {} {})",
-     qrd.request_id, qrd.room_id, qrd.date);
+    return std::format("{}({} {} {})",
+     sgn, qrd.request_id, qrd.room_id, qrd.date);
   }
 
-  return "ERROR";
+  return std::format("ERROR: {}", v);
 }
 
+
+RoomAllocator::RequestMarker &
+RoomAllocator::notify_marker_ (RequestId request_id,
+                               RoomId room_id)
+{
+  if (request_markers_.contains(request_id))
+    return request_markers_.at(request_id);
+  
+  RequestMarker marker;
+  marker.request_id = request_id;
+  marker.room_id = room_id;
+
+  std::cout << "Request ID: " << request_id << std::endl;
+  for (RoomId excl_room_id : valid_rooms_.at(request_id)) {
+    if (excl_room_id == room_id)
+      continue;
+    
+    marker.excluded_rooms.push_back(excl_room_id);
+    std::cout << "excluded: " << excl_room_id << std::endl;
+  }
+
+  unfinished_markers_.insert(request_id);
+  return (request_markers_[request_id] = std::move(marker));
+}
+
+
+void
+RoomAllocator::add_dates_to_marker_ (RequestMarker &m,
+                                     Date start_date,
+                                     int length)
+{
+  m.start_date = start_date;
+  m.end_date = start_date + length - 1;
+  
+  for (Date date = start_date; date < m.end_date; ++date)
+    m.excluded_dates.push_back(date);
+
+  for (RoomId excl_room_id : valid_rooms_.at(m.request_id)) {
+    if (excl_room_id == m.room_id)
+      continue;
+
+    m.excluded_rooms_dated.push_back(m.room_id);
+    m.excluded_dates_idx = 0;
+    m.excluded_rooms_dated_idx = 0;
+  }
+}
 
 
 static const std::vector<Room> sample_rooms = {
@@ -463,9 +592,18 @@ main ([[maybe_unused]] int argc,
 {
   RoomAllocator room_allocator(sample_rooms, sample_requests, sample_days);
   int rc = room_allocator.run();
-  if (rc == 0) {
-    std::vector<Decision> decisions = room_allocator.decode();
-    std::cout << "sat" << std::endl;
+
+  if (rc != 0)
+    return rc;
+
+  std::vector<Decision> decisions = room_allocator.decode();
+
+  for (const Decision &d : decisions) {
+    std::cout << std::format("{} {} {} {}",
+      d.request_id, d.room_id, d.start_date, d.end_date)
+      << std::endl;
   }
+  
+  std::cout << "sat" << std::endl;
   return 0;
 }

@@ -1,6 +1,7 @@
-#ifndef __bsp3_room_allocator_hpp__
-#define __bsp3_room_allocator_hpp__
+#ifndef __bsp3_room_allocator_v1_hpp__
+#define __bsp3_room_allocator_v1_hpp__
 
+#include <compare>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -51,7 +52,7 @@ private:
     int request_id;
     int room_id;
 
-    int
+    std::strong_ordering
     operator<=> (const QrTuple &rhs)
     const
     {
@@ -60,7 +61,7 @@ private:
 
       sgn = lhs.request_id - rhs.request_id;
       if (sgn)
-        return sgn;
+        return sgn < 0 ? std::strong_ordering::less : std::strong_ordering::greater;
 
       sgn = lhs.room_id - rhs.room_id;
       return sgn;
@@ -94,13 +95,17 @@ private:
 
 
   struct RequestMarker {
+    RequestId request_id;
     RoomId room_id;
-    std::vector<RoomId> excluded_rooms; /* shrinks */
+    std::vector<RoomId> excluded_rooms;
     size_t excluded_rooms_idx = 0;
 
-    std::optional<Date> start_date;
-    std::optional< std::vector<Date> > excluded_dates; /* shrinks */
-    size_t excluded_dates_idx = 0;
+    std::optional<Date> start_date = std::nullopt;
+      Date end_date = -1;
+      std::vector<Date> excluded_dates;
+      std::vector<RoomId> excluded_rooms_dated;
+      size_t excluded_dates_idx = 0;
+      size_t excluded_rooms_dated_idx = 0;
 
     bool
     is_finished ()
@@ -109,11 +114,10 @@ private:
       if (excluded_rooms_idx < excluded_rooms.size())
         return false;
 
-      if (! excluded_dates.has_value() )
+      if (! start_date.has_value() )
         return false;
 
-      if (excluded_dates.has_value()
-       && excluded_dates_idx < excluded_dates->size())
+      if (excluded_dates_idx < excluded_dates.size())
         return false;
       
       return true;
@@ -125,8 +129,9 @@ public:
   RoomAllocator (const std::vector<Room> &rooms,
                  const std::vector<Request> &requests,
                  int days);
+  ~RoomAllocator();
   int run ();
-  std::vector<Decision> decode() const;
+  std::vector<Decision> decode();
 
 protected:
   /*
@@ -155,6 +160,7 @@ private:
 
   std::string pr_ (int v) const;
   RequestMarker &notify_marker_ (RequestId request_id, RoomId room_id);
+  void add_dates_to_marker_ (RequestMarker &marker, Date first_date, int length);
 
 private:
   /*
@@ -200,6 +206,9 @@ private:
   std::set<int> true_norm_;
   std::set<int> true_start_;
 
+  std::unordered_map<RequestId, std::set<RoomId>> valid_rooms_;
+  std::unordered_map<RoomId, std::set<RequestId>> valid_requests_;
+  
   std::unordered_map<RequestId, RequestMarker> request_markers_;
   // std::queue<RequestId> unfinished_markers_;
   std::set<RequestId> unfinished_markers_;
@@ -212,5 +221,5 @@ private:
 
 
 }
-#endif /*__bsp3_room_allocator_hpp__*/
+#endif /*__bsp3_room_allocator_v1_hpp__*/
 
